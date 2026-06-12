@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""tiktok-stats — fetch last N videos' view/like/comment/share counts for one or more TikTok handles.
+
+Usage:
+    tiktok-stats <handle> [<handle> ...]              # last 3 videos each
+    tiktok-stats -n 10 <handle>                       # last 10 videos
+    tiktok-stats --json <handle>                      # emit JSON instead of a table
+    tiktok-stats                                      # use accounts from ~/.config/tiktok-stats/accounts.txt
+
+Handles may be passed bare ("sample.account") or as full URLs.
+
+Backed by yt-dlp; works against public profiles, no login or API key required.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+
+ACCOUNTS_FILE = Path.home() / ".config" / "tiktok-stats" / "accounts.txt"
+
+
+def normalize_handle(raw: str) -> tuple[str, str]:
+    """Return (display_handle, profile_url) for a bare handle or full URL."""
+    raw = raw.strip().lstrip("@")
+    if raw.startswith("http"):
+        # last path segment, stripped of @ and query
+        segment = raw.rstrip("/").split("/")[-1].split("?")[0]
+        handle = segment.lstrip("@")
+    else:
+        handle = raw
+    return handle, f"https://www.tiktok.com/@{handle}"
+
+
+def fetch_videos(handle: str, url: str, limit: int) -> list[dict]:
+    """Run yt-dlp and parse one JSON object per video."""
+    proc = subprocess.run(
+        [
+            "yt-dlp",
+            "--skip-download",
+            "--dump-json",
+            "--playlist-end", str(limit),
+            "--no-warnings",
+            url,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    videos: list[dict] = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            videos.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return videos
+
+
+def fmt_int(n) -> str:
+    if n is None:
+        return "-"
+    n = int(n)
+    if n >= 1_000_000:
+        return f"{n/1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n/1_000:.1f}K"
+    return str(n)
+
+
+def fmt_date(s) -> str:
+    if not s or len(s) != 8:
+        return "-"
+    return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+
+
+def print_table(handle: str, videos: list[dict]) -> None:
+    if not videos:
+        print(f"\n@{handle}  (no videos)")
+        return
+    print(f"\n@{handle}")
+    print(f"  {'DATE':<11} {'VIEWS':>8} {'LIKES':>7} {'COMM':>6} {'SHARE':>6}  TITLE")
+    for v in videos:
+        title = (v.get("title") or v.get("description") or "").splitlines()[0]
+        if len(title) > 60:
+            title = title[:57] + "..."
+        print(
+            f"  {fmt_date(v.get('upload_date')):<11} "
+            f"{fmt_int(v.get('view_count')):>8} "
+            f"{fmt_int(v.get('like_count')):>7} "
+            f"{fmt_int(v.get('comment_count')):>6} "
+            f"{fmt_int(v.get('repost_count')):>6}  "
+            f"{title}"
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Last N videos' stats for TikTok handles.")
+    parser.add_argument("handles", nargs="*", help="TikTok @handle or profile URL")
+    parser.add_argument("-n", "--count", type=int, default=3, help="videos per handle (default 3)")
+    parser.add_argument("--json", action="store_true", help="emit JSON instead of a table")
+    args = parser.parse_args()
+
+    handles_raw = args.handles
+    if not handles_raw and ACCOUNTS_FILE.exists():
+        handles_raw = [
+            line for line in ACCOUNTS_FILE.read_text().splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+    if not handles_raw:
+        parser.error(
+            "no handles given. Pass them as args, or create "
+            f"{ACCOUNTS_FILE} (one handle per line)."
+        )
+
+    pairs = [normalize_handle(h) for h in handles_raw]
+
+    results: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(pairs))) as pool:
+        futures = {
+            pool.submit(fetch_videos, handle, url, args.count): handle
+            for handle, url in pairs
+        }
+        for fut in as_completed(futures):
+            handle = futures[fut]
+            try:
+                results[handle] = fut.result()
+            except Exception as e:
+                print(f"  {handle}: error — {e}", file=sys.stderr)
+                results[handle] = []
+
+    if args.json:
+        out = {
+            handle: [
+                {
+                    "id": v.get("id"),
+                    "url": v.get("webpage_url"),
+                    "upload_date": v.get("upload_date"),
+                    "title": (v.get("title") or v.get("description") or "").splitlines()[0],
+                    "views": v.get("view_count"),
+                    "likes": v.get("like_count"),
+                    "comments": v.get("comment_count"),
+                    "shares": v.get("repost_count"),
+                }
+                for v in results.get(handle, [])
+            ]
+            for handle, _ in pairs
+        }
+        print(json.dumps(out, indent=2))
+    else:
+        for handle, _ in pairs:
+            print_table(handle, results.get(handle, []))
+        print()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

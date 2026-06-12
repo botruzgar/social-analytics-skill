@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""youtube-stats — fetch last N videos' view/like/comment counts for one or more YouTube channels.
+
+Usage:
+    youtube-stats <handle> [<handle> ...]             # last 3 videos each
+    youtube-stats -n 10 <handle>                      # last 10 videos
+    youtube-stats --json <handle>                     # emit JSON instead of a table
+    youtube-stats                                     # use accounts from ~/.config/youtube-stats/accounts.txt
+
+Handles may be passed bare ("@MKBHD", "MKBHD"), as channel IDs ("UCBJycsmduvYEL83R_U4JriQ"),
+or as full URLs ("https://www.youtube.com/@MKBHD").
+
+Backed by yt-dlp; works against public channels, no API key required.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+
+ACCOUNTS_FILE = Path.home() / ".config" / "youtube-stats" / "accounts.txt"
+
+
+def normalize_handle(raw: str) -> tuple[str, str]:
+    """Return (display, videos-tab URL) for a bare handle, channel ID, or full URL."""
+    raw = raw.strip()
+    if raw.startswith("http"):
+        # already a URL — make sure /videos is appended so we get the uploads tab
+        if "/videos" not in raw:
+            raw = raw.rstrip("/") + "/videos"
+        # display is the last path segment before /videos
+        display = raw.replace("/videos", "").rstrip("/").split("/")[-1]
+        return display.lstrip("@"), raw
+    raw = raw.lstrip("@")
+    if raw.startswith("UC") and len(raw) == 24:
+        return raw, f"https://www.youtube.com/channel/{raw}/videos"
+    return raw, f"https://www.youtube.com/@{raw}/videos"
+
+
+def fetch_videos(handle: str, url: str, limit: int) -> list[dict]:
+    proc = subprocess.run(
+        [
+            "yt-dlp",
+            "--skip-download",
+            "--dump-json",
+            "--playlist-end", str(limit),
+            "--no-warnings",
+            url,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    videos: list[dict] = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            videos.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return videos
+
+
+def fmt_int(n) -> str:
+    if n is None:
+        return "-"
+    n = int(n)
+    if n >= 1_000_000:
+        return f"{n/1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n/1_000:.1f}K"
+    return str(n)
+
+
+def fmt_date(s) -> str:
+    if not s or len(s) != 8:
+        return "-"
+    return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+
+
+def print_table(handle: str, videos: list[dict]) -> None:
+    if not videos:
+        print(f"\n@{handle}  (no videos)")
+        return
+    print(f"\n@{handle}")
+    print(f"  {'DATE':<11} {'VIEWS':>8} {'LIKES':>7} {'COMM':>6}  TITLE")
+    for v in videos:
+        title = (v.get("title") or "").splitlines()[0]
+        if len(title) > 64:
+            title = title[:61] + "..."
+        print(
+            f"  {fmt_date(v.get('upload_date')):<11} "
+            f"{fmt_int(v.get('view_count')):>8} "
+            f"{fmt_int(v.get('like_count')):>7} "
+            f"{fmt_int(v.get('comment_count')):>6}  "
+            f"{title}"
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Last N videos' stats for YouTube channels.")
+    parser.add_argument("handles", nargs="*", help="YouTube @handle, channel ID, or URL")
+    parser.add_argument("-n", "--count", type=int, default=3, help="videos per channel (default 3)")
+    parser.add_argument("--json", action="store_true", help="emit JSON instead of a table")
+    args = parser.parse_args()
+
+    handles_raw = args.handles
+    if not handles_raw and ACCOUNTS_FILE.exists():
+        handles_raw = [
+            line for line in ACCOUNTS_FILE.read_text().splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+    if not handles_raw:
+        parser.error(
+            "no handles given. Pass them as args, or create "
+            f"{ACCOUNTS_FILE} (one handle per line)."
+        )
+
+    pairs = [normalize_handle(h) for h in handles_raw]
+
+    results: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(pairs))) as pool:
+        futures = {
+            pool.submit(fetch_videos, handle, url, args.count): handle
+            for handle, url in pairs
+        }
+        for fut in as_completed(futures):
+            handle = futures[fut]
+            try:
+                results[handle] = fut.result()
+            except Exception as e:
+                print(f"  {handle}: error — {e}", file=sys.stderr)
+                results[handle] = []
+
+    if args.json:
+        out = {
+            handle: [
+                {
+                    "id": v.get("id"),
+                    "url": v.get("webpage_url"),
+                    "upload_date": v.get("upload_date"),
+                    "title": (v.get("title") or "").splitlines()[0],
+                    "views": v.get("view_count"),
+                    "likes": v.get("like_count"),
+                    "comments": v.get("comment_count"),
+                }
+                for v in results.get(handle, [])
+            ]
+            for handle, _ in pairs
+        }
+        print(json.dumps(out, indent=2))
+    else:
+        for handle, _ in pairs:
+            print_table(handle, results.get(handle, []))
+        print()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

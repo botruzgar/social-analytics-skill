@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""instagram-stats — fetch last N posts' view/like/comment counts for one or more Instagram handles.
+
+Usage:
+    instagram-stats <handle> [<handle> ...]            # last 3 posts each
+    instagram-stats -n 10 <handle>                     # last 10 posts
+    instagram-stats --json <handle>                    # emit JSON instead of a table
+    instagram-stats                                    # use accounts from ~/.config/instagram-stats/accounts.txt
+
+Handles may be passed bare ("sample.account") or as full URLs.
+
+LOGIN REQUIRED (one-time): Instagram blocks anonymous GraphQL since 2024+.
+Use a burner / secondary account, not your main:
+
+    instaloader --login=<burner_username>
+
+That writes ~/.config/instaloader/session-<burner_username>. After that, set:
+
+    export IG_SESSION_USER=<burner_username>
+
+(or stash it in your shell rc). This script picks the session up from that env var.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+try:
+    import instaloader
+except ModuleNotFoundError:
+    sys.exit(
+        "instaloader is not installed. Install with: pipx install instaloader\n"
+        "Then log in once: instaloader --login=<burner_username>"
+    )
+
+
+ACCOUNTS_FILE = Path.home() / ".config" / "instagram-stats" / "accounts.txt"
+
+
+def normalize_handle(raw: str) -> str:
+    raw = raw.strip().lstrip("@")
+    if raw.startswith("http"):
+        return raw.rstrip("/").split("/")[-1].split("?")[0].lstrip("@")
+    return raw
+
+
+def make_loader() -> instaloader.Instaloader:
+    L = instaloader.Instaloader(
+        download_pictures=False,
+        download_videos=False,
+        download_video_thumbnails=False,
+        download_geotags=False,
+        download_comments=False,
+        save_metadata=False,
+        compress_json=False,
+        quiet=True,
+    )
+    session_user = os.environ.get("IG_SESSION_USER")
+    if not session_user:
+        sys.exit(
+            "IG_SESSION_USER not set. Log in once with `instaloader --login=<burner>`, "
+            "then `export IG_SESSION_USER=<burner>` and re-run."
+        )
+    try:
+        L.load_session_from_file(session_user)
+    except FileNotFoundError:
+        sys.exit(
+            f"No saved session for '{session_user}'. Run: instaloader --login={session_user}"
+        )
+    return L
+
+
+def fetch_videos(L: instaloader.Instaloader, handle: str, limit: int) -> list[dict]:
+    profile = instaloader.Profile.from_username(L.context, handle)
+    out: list[dict] = []
+    for i, post in enumerate(profile.get_posts()):
+        if i >= limit:
+            break
+        out.append({
+            "shortcode": post.shortcode,
+            "url": f"https://www.instagram.com/p/{post.shortcode}/",
+            "upload_date": post.date_utc.strftime("%Y%m%d"),
+            "title": (post.caption or "").splitlines()[0] if post.caption else "",
+            "view_count": post.video_view_count if post.is_video else None,
+            "like_count": post.likes,
+            "comment_count": post.comments,
+            "is_video": post.is_video,
+        })
+    return out
+
+
+def fmt_int(n) -> str:
+    if n is None:
+        return "-"
+    n = int(n)
+    if n >= 1_000_000:
+        return f"{n/1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n/1_000:.1f}K"
+    return str(n)
+
+
+def fmt_date(s) -> str:
+    if not s or len(s) != 8:
+        return "-"
+    return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+
+
+def print_table(handle: str, posts: list[dict]) -> None:
+    if not posts:
+        print(f"\n@{handle}  (no posts)")
+        return
+    print(f"\n@{handle}")
+    print(f"  {'DATE':<11} {'TYPE':<5} {'VIEWS':>8} {'LIKES':>7} {'COMM':>6}  TITLE")
+    for p in posts:
+        title = p.get("title") or ""
+        if len(title) > 60:
+            title = title[:57] + "..."
+        kind = "video" if p.get("is_video") else "photo"
+        print(
+            f"  {fmt_date(p.get('upload_date')):<11} "
+            f"{kind:<5} "
+            f"{fmt_int(p.get('view_count')):>8} "
+            f"{fmt_int(p.get('like_count')):>7} "
+            f"{fmt_int(p.get('comment_count')):>6}  "
+            f"{title}"
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Last N posts' stats for Instagram handles.")
+    parser.add_argument("handles", nargs="*", help="Instagram @handle or profile URL")
+    parser.add_argument("-n", "--count", type=int, default=3, help="posts per handle (default 3)")
+    parser.add_argument("--json", action="store_true", help="emit JSON instead of a table")
+    args = parser.parse_args()
+
+    handles_raw = args.handles
+    if not handles_raw and ACCOUNTS_FILE.exists():
+        handles_raw = [
+            line for line in ACCOUNTS_FILE.read_text().splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+    if not handles_raw:
+        parser.error(
+            "no handles given. Pass them as args, or create "
+            f"{ACCOUNTS_FILE} (one handle per line)."
+        )
+
+    handles = [normalize_handle(h) for h in handles_raw]
+    L = make_loader()
+
+    results: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(handles))) as pool:
+        futures = {
+            pool.submit(fetch_videos, L, h, args.count): h
+            for h in handles
+        }
+        for fut in as_completed(futures):
+            h = futures[fut]
+            try:
+                results[h] = fut.result()
+            except Exception as e:
+                print(f"  {h}: error — {e}", file=sys.stderr)
+                results[h] = []
+
+    if args.json:
+        print(json.dumps({h: results.get(h, []) for h in handles}, indent=2))
+    else:
+        for h in handles:
+            print_table(h, results.get(h, []))
+        print()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
